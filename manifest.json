@@ -1,0 +1,15 @@
+{
+  "name": "Event Photo Capture",
+  "short_name": "EventCam",
+  "start_url": "index.html",
+  "display": "standalone",
+  "background_color": "#111111",
+  "theme_color": "#111111",
+  "icons": [
+    {
+      "src": "https://cdn-icons-png.flaticon.com/512/3001/3001785.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

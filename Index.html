@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>Event Camera</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #111; width: 100vw; height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; font-family: -apple-system, BlinkMacSystemFont, sans-serif; color: white; -webkit-tap-highlight-color: transparent; user-select: none; }
+    #cam { display: none; }
+    #tap-area { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; cursor: pointer; z-index: 1; }
+    .camera-icon { font-size: 64px; margin-bottom: 16px; opacity: 0.75; }
+    #tap-label { font-size: 17px; font-weight: 500; opacity: 0.55; letter-spacing: 0.3px; }
+    #status { position: fixed; bottom: 48px; left: 50%; transform: translateX(-50%); font-size: 13px; font-weight: 600; white-space: nowrap; padding: 8px 18px; border-radius: 24px; background: rgba(255,255,255,0.13); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.15); opacity: 0; transition: opacity 0.3s; z-index: 5; pointer-events: none; }
+    #queue-badge { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); font-size: 12px; font-weight: 700; padding: 5px 14px; border-radius: 20px; background: rgba(220, 130, 0, 0.9); color: white; display: none; z-index: 5; pointer-events: none; }
+  </style>
+</head>
+<body>
+
+  <input type="file" id="cam" accept="image/*" capture="environment">
+
+  <div id="tap-area">
+    <div class="camera-icon">📷</div>
+    <div id="tap-label">Tap to take a photo</div>
+  </div>
+
+  <div id="status"></div>
+  <div id="queue-badge"></div>
+
+<script>
+  const API_URL = "https://script.google.com/macros/s/AKfycbyL0stewmjxh_ZLTJPW6LqD6fvHTcNjgefpV6dSZc0pkp-HSLg0REqLwwK8SsF3BDI/exec";
+  const MAX_FILE_BYTES = 35 * 1024 * 1024; 
+
+  const cam = document.getElementById('cam');
+  const tapArea = document.getElementById('tap-area');
+  const tapLabel = document.getElementById('tap-label');
+  const statusEl = document.getElementById('status');
+  const queueBadge = document.getElementById('queue-badge');
+  let db;
+
+  // Register real Service Worker
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+
+  // IndexedDB Setup
+  const dbReq = indexedDB.open('EventCameraQueue', 1);
+  dbReq.onupgradeneeded = e => { e.target.result.createObjectStore('queue', { keyPath: 'id', autoIncrement: true }); };
+  dbReq.onsuccess = e => { db = e.target.result; refreshBadge(); syncQueue(); };
+
+  window.addEventListener('online', () => syncQueue());
+  window.addEventListener('offline', () => showStatus('📡 Offline — queued internally'));
+
+  function openCamera() { cam.value = ''; cam.click(); }
+  window.addEventListener('load', () => { setTimeout(openCamera, 300); });
+  tapArea.addEventListener('click', openCamera);
+
+  cam.addEventListener('change', e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (file.size > MAX_FILE_BYTES) { showStatus('⚠️ Photo too large (35MB limit)'); return; }
+
+    tapLabel.textContent = 'Tap to take another';
+    showStatus('⏳ Processing…', 0);
+
+    const fileName = `Photo_${Date.now()}.jpg`;
+    const reader = new FileReader();
+    reader.onload = ev => {
+      const base64 = ev.target.result;
+      if (navigator.onLine) { uploadToDrive(base64, fileName, null); } 
+      else { saveToQueue(base64, fileName); }
+    };
+    reader.readAsDataURL(file);
+  });
+
+  function saveToQueue(base64, fileName) {
+    if (!db) return;
+    const tx = db.transaction(['queue'], 'readwrite');
+    tx.objectStore('queue').add({ base64, fileName });
+    tx.oncomplete = () => { showStatus('📦 Saved to local queue'); refreshBadge(); };
+  }
+
+  function uploadToDrive(base64, fileName, dbKey) {
+    showStatus('⬆️ Uploading to Drive…', 0);
+    
+    fetch(API_URL, {
+      method: "POST",
+      mode: "no-cors", // Bypasses browser strict pre-flight checks cleanly
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ base64: base64, fileName: fileName })
+    })
+    .then(() => {
+      showStatus('✅ Uploaded to Drive');
+      if (dbKey !== null && db) {
+        const tx = db.transaction(['queue'], 'readwrite');
+        tx.objectStore('queue').delete(dbKey);
+        tx.oncomplete = () => { refreshBadge(); syncQueue(); };
+      }
+    })
+    .catch(() => {
+      showStatus('📦 Upload missed connection — queued');
+      if (dbKey === null) saveToQueue(base64, fileName);
+    });
+  }
+
+  function syncQueue() {
+    if (!db || !navigator.onLine) return;
+    db.transaction(['queue'], 'readonly').objectStore('queue').openCursor().onsuccess = e => {
+      const cursor = e.target.result;
+      if (cursor) uploadToDrive(cursor.value.base64, cursor.value.fileName, cursor.value.id);
+    };
+  }
+
+  function refreshBadge() {
+    if (!db) return;
+    db.transaction(['queue'], 'readonly').objectStore('queue').count().onsuccess = e => {
+      const n = e.target.result;
+      queueBadge.textContent = `${n} photo${n === 1 ? '' : 's'} queued`;
+      queueBadge.style.display = n > 0 ? 'block' : 'none';
+    };
+  }
+
+  let statusTimer;
+  function showStatus(msg, duration = 3500) {
+    statusEl.textContent = msg; statusEl.style.opacity = '1';
+    clearTimeout(statusTimer);
+    if (duration > 0) statusTimer = setTimeout(() => { statusEl.style.opacity = '0'; }, duration);
+  }
+</script>
+</body>
+</html>
